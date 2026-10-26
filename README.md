@@ -108,6 +108,24 @@ Les paramètres de collecte sont dans l'objet `LINKXP_COLLECT` en tête de `coll
 
 Le détail du protocole de collecte, du parsing et de la gestion des anomalies est documenté dans les commentaires de `collector.js`.
 
+### Tester l'arrêt sur blocage
+
+Une copie chargée en mode développeur (pas celle du Store) peut simuler un signal de blocage LinkedIn. À faire avant toute première collecte sur le compte d'un testeur, pour chaque signal :
+
+1. `chrome://extensions/` > LinkXP > **service worker** : dans la console, armer la simulation
+   ```js
+   chrome.storage.local.set({ simulateBlock: { signal: '429', route: 'post_stats' } })
+   ```
+   `signal` : `429`, `999`, `login` (redirection vers la connexion) ou `checkpoint` ; `route` : `post_stats` (page de statistiques, par défaut), `comments`, `profile_updates`… ou `any` pour la prochaine requête. La requête visée n'est pas envoyée à LinkedIn ; la simulation sert une seule fois.
+2. Lancer **Collecter mes publications**. Sur `post_stats`, il faut au moins un post dans la file de détail (sinon prendre `any`).
+3. Vérifier :
+   - la console affiche `Blocage LinkedIn simulé` et plus aucune requête LinkedIn ne part ensuite (onglet Réseau de l'onglet LinkedIn) ;
+   - la popup affiche « Collecte momentanément indisponible. Réessayez plus tard. », sans bouton **Reprendre la collecte** ;
+   - `chrome.storage.local.get(['collectJob', 'collectState'])` : `collectJob.status` et `collectState.status` valent `blocked` ;
+   - `chrome.alarms.getAll()` ne contient pas `linkxp-collect-resume`, y compris après un arrêt du service worker (bouton « Arrêter » dans `chrome://serviceworker-internals`) ou un redémarrage de Chrome ;
+   - dans `tl_linkedin_collect_log`, la dernière ligne du passage : statut HTTP simulé (200 pour `login` / `checkpoint`), `success = 0`, anomalies `blocked_429`, `blocked_999` ou `redirected_to_verification`, plus `simulated_block`.
+4. La collecte ne repart que si l'utilisateur la relance (nouveau passage, inventaire compris).
+
 ## Build et packaging
 
 Pas de build nécessaire. L'extension est distribuée uniquement par le Chrome Web Store. Pour publier une nouvelle version :

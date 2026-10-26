@@ -456,6 +456,40 @@ async function linkxpLinkedInRequest(path, kind) {
 const LINKXP_JOB_KEY = 'collectJob';
 const LINKXP_DAILY_KEY = 'collectDaily';
 
+const LINKXP_SIMULATE_KEY = 'simulateBlock';
+
+// Réponses simulées : ce que linkxpLinkedInRequest renverrait sur un vrai signal de blocage
+const LINKXP_SIMULATED_SIGNALS = {
+    429: { status: 429, finalUrl: '' },
+    999: { status: 999, finalUrl: '' },
+    login: { status: 200, finalUrl: 'https://www.linkedin.com/login?session_redirect=%2Fanalytics%2F' },
+    checkpoint: { status: 200, finalUrl: 'https://www.linkedin.com/checkpoint/challenge/' },
+};
+
+/**
+ * Test de l'arrêt sur blocage, version non empaquetée seulement (une installation du Store a un update_url).
+ * Dans la console du service worker :
+ *   chrome.storage.local.set({ simulateBlock: { signal: '429', route: 'post_stats' } })
+ * signal : 429, 999, login ou checkpoint ; route : celle du journal (post_stats par défaut, any pour la
+ * prochaine requête). La requête visée n'est pas envoyée à LinkedIn ; la simulation sert une seule fois.
+ */
+async function linkxpSimulatedBlock(route) {
+    if ('update_url' in chrome.runtime.getManifest()) return null;
+
+    const { [LINKXP_SIMULATE_KEY]: simulate } = await chrome.storage.local.get(LINKXP_SIMULATE_KEY);
+    const target = simulate?.route || 'post_stats';
+    if (!simulate || (target !== 'any' && target !== route)) return null;
+
+    await chrome.storage.local.remove(LINKXP_SIMULATE_KEY);
+    const signal = LINKXP_SIMULATED_SIGNALS[String(simulate.signal)];
+    if (!signal) {
+        console.warn('Signal simulé inconnu (429, 999, login ou checkpoint) :', simulate.signal);
+        return null;
+    }
+    console.warn(`Blocage LinkedIn simulé (${simulate.signal}) sur ${route}`);
+    return { ...signal, durationMs: 0, body: null, text: null, error: null, simulated: true };
+}
+
 // Jour local (AAAA-MM-JJ) du plafond de requêtes
 function linkxpToday() {
     return new Date().toLocaleDateString('sv-SE');
@@ -726,24 +760,7 @@ class LinkXPCollector {
         await this.pause();
         const calledAt = Date.now();
 
-        let result;
-        try {
-            const [injection] = await chrome.scripting.executeScript({
-                target: { tabId: this.tabId },
-                func: linkxpLinkedInRequest,
-                args: [path, kind],
-            });
-            result = injection?.result || { status: 0, error: 'Aucun résultat d\'injection' };
-        } catch (error) {
-            // Onglet fermé ou en cours de navigation : on retrouve un onglet LinkedIn et on réessaie une fois
-            this.tabId = await this.findLinkedInTab();
-            const [injection] = await chrome.scripting.executeScript({
-                target: { tabId: this.tabId },
-                func: linkxpLinkedInRequest,
-                args: [path, kind],
-            });
-            result = injection?.result || { status: 0, error: String(error.message || error) };
-        }
+        const result = await linkxpSimulatedBlock(route) || await this.injectLinkedInRequest(path, kind);
         this.job.lastLinkedInCall = Date.now();
 
         const entry = {
@@ -762,6 +779,8 @@ class LinkXPCollector {
         if (result.status === 429 || result.status === 999 || blockedUrl) {
             entry.success = false;
             entry.anomalies.push(blockedUrl ? 'redirected_to_verification' : `blocked_${result.status}`);
+            if (result.simulated) entry.anomalies.push('simulated_block');
+            entry.error = `Blocage LinkedIn : arrêt de la collecte${blockedUrl ? ` (${new URL(result.finalUrl).pathname})` : ''}`;
             throw new LinkedInBlockedError(`LinkedIn a bloqué la requête ${route} (${result.status})`);
         }
         if (!entry.success) {
@@ -769,6 +788,26 @@ class LinkXPCollector {
         }
 
         return { result, entry };
+    }
+
+    async injectLinkedInRequest(path, kind) {
+        try {
+            const [injection] = await chrome.scripting.executeScript({
+                target: { tabId: this.tabId },
+                func: linkxpLinkedInRequest,
+                args: [path, kind],
+            });
+            return injection?.result || { status: 0, error: 'Aucun résultat d\'injection' };
+        } catch (error) {
+            // Onglet fermé ou en cours de navigation : on retrouve un onglet LinkedIn et on réessaie une fois
+            this.tabId = await this.findLinkedInTab();
+            const [injection] = await chrome.scripting.executeScript({
+                target: { tabId: this.tabId },
+                func: linkxpLinkedInRequest,
+                args: [path, kind],
+            });
+            return injection?.result || { status: 0, error: String(error.message || error) };
+        }
     }
 
     async fetchMe() {
