@@ -490,6 +490,21 @@ async function linkxpSimulatedBlock(route) {
     return { ...signal, durationMs: 0, body: null, text: null, error: null, simulated: true };
 }
 
+const LINKXP_DEV_CAP_KEY = 'devDailyCap';
+
+/**
+ * Plafond de requêtes du jour. Une version non empaquetée peut le baisser pour tester l'arrêt au plafond
+ * et la reprise du lendemain. Dans la console du service worker :
+ *   chrome.storage.local.set({ devDailyCap: 30 })
+ * chrome.storage.local.remove('devDailyCap') rétablit le plafond normal. Ignoré sur une installation du Store.
+ */
+async function linkxpDailyCap() {
+    if ('update_url' in chrome.runtime.getManifest()) return LINKXP_COLLECT.DAILY_REQUEST_CAP;
+
+    const { [LINKXP_DEV_CAP_KEY]: cap } = await chrome.storage.local.get(LINKXP_DEV_CAP_KEY);
+    return Number.isInteger(cap) && cap > 0 ? cap : LINKXP_COLLECT.DAILY_REQUEST_CAP;
+}
+
 // Jour local (AAAA-MM-JJ) du plafond de requêtes
 function linkxpToday() {
     return new Date().toLocaleDateString('sv-SE');
@@ -589,13 +604,14 @@ class LinkXPCollector {
         const requests = queue.reduce((n, item) => n + (item.readComments && item.inventoryComments !== 0 ? 2 : 1), 0);
         const average = ([min, max]) => (min + max) / 2;
         const longPauses = queue.length ? Math.floor((this.job.statsSinceLongPause + queue.length - 1) / LINKXP_COLLECT.LONG_PAUSE_EVERY) : 0;
-        const budget = Math.max(0, LINKXP_COLLECT.DAILY_REQUEST_CAP - await this.dailyCount());
+        const cap = await linkxpDailyCap();
+        const budget = Math.max(0, cap - await this.dailyCount());
 
         return {
             remainingMs: Math.round(extraMs + requests * (average(LINKXP_COLLECT.DETAIL_DELAY_MS) + 1000)
                 + longPauses * average(LINKXP_COLLECT.LONG_PAUSE_MS)),
             // 0 : fin aujourd'hui ; sinon nombre de jours de plus, le plafond étant remis à zéro chaque jour
-            extraDays: requests > budget ? Math.ceil((requests - budget) / LINKXP_COLLECT.DAILY_REQUEST_CAP) : 0,
+            extraDays: requests > budget ? Math.ceil((requests - budget) / cap) : 0,
         };
     }
 
@@ -738,14 +754,14 @@ class LinkXPCollector {
 
     // Un post n'est pas commencé s'il ne peut pas être fini dans le plafond du jour
     async checkDailyBudget(needed) {
-        if (await this.dailyCount() + needed > LINKXP_COLLECT.DAILY_REQUEST_CAP) {
+        if (await this.dailyCount() + needed > await linkxpDailyCap()) {
             throw new DailyCapError();
         }
     }
 
     async countRequest() {
         const count = await this.dailyCount();
-        if (count >= LINKXP_COLLECT.DAILY_REQUEST_CAP) {
+        if (count >= await linkxpDailyCap()) {
             throw new DailyCapError();
         }
         await chrome.storage.local.set({ [LINKXP_DAILY_KEY]: { day: linkxpToday(), count: count + 1 } });

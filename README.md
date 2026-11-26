@@ -83,7 +83,7 @@ Les paramètres de collecte sont dans l'objet `LINKXP_COLLECT` en tête de `coll
 | `INVENTORY_DELAY_MS` | 3 000 – 5 000 | Délai aléatoire entre deux requêtes de l'inventaire (ms) |
 | `DETAIL_DELAY_MS` | 8 000 – 15 000 | Délai aléatoire entre deux requêtes de la collecte détaillée (ms) |
 | `LONG_PAUSE_EVERY` / `LONG_PAUSE_MS` | 25 / 3 – 6 min | Pause longue toutes les 25 pages de statistiques |
-| `DAILY_REQUEST_CAP` | 300 | Requêtes LinkedIn par jour, tous passages confondus |
+| `DAILY_REQUEST_CAP` | 300 | Requêtes LinkedIn par jour, tous passages confondus (réglable en développement, voir plus bas) |
 | `INVENTORY_MAX_PAGES` | 10 | Pages d'inventaire max (× 50 = 500 publications) |
 | `MATURITY_DAYS` | 7 | Aucun post n'est détaillé avant J+7 |
 | `DETAIL_WINDOW_DAYS` | 365 | Seuls les posts des 12 derniers mois sont détaillés |
@@ -125,6 +125,31 @@ Une copie chargée en mode développeur (pas celle du Store) peut simuler un sig
    - `chrome.alarms.getAll()` ne contient pas `linkxp-collect-resume`, y compris après un arrêt du service worker (bouton « Arrêter » dans `chrome://serviceworker-internals`) ou un redémarrage de Chrome ;
    - dans `tl_linkedin_collect_log`, la dernière ligne du passage : statut HTTP simulé (200 pour `login` / `checkpoint`), `success = 0`, anomalies `blocked_429`, `blocked_999` ou `redirected_to_verification`, plus `simulated_block`.
 4. La collecte ne repart que si l'utilisateur la relance (nouveau passage, inventaire compris).
+
+### Tester le plafond du jour et une collecte en plusieurs passages
+
+Une copie chargée en mode développeur peut baisser le plafond de requêtes du jour, pour qu'un compte de test l'atteigne sans 300 requêtes. Le test dure deux jours : la reprise a lieu le lendemain, entre 0 h 10 et 0 h 40, Chrome restant ouvert.
+
+1. `chrome://extensions/` > LinkXP > **service worker** : dans la console, baisser le plafond
+   ```js
+   chrome.storage.local.set({ devDailyCap: 30 })
+   ```
+   Le compte de test doit avoir assez de posts détaillables (plus de J+7, moins de 12 mois) pour dépasser 30 requêtes, inventaire compris.
+2. Lancer **Collecter mes publications**.
+3. Jour 1, vérifier :
+   - la popup affiche « Limite du jour atteinte : la collecte reprendra seule demain, laissez Chrome ouvert. » ;
+   - `chrome.storage.local.get(['collectJob', 'collectState', 'collectDaily'])` : `status` vaut `daily_cap`, `collectDaily.count` vaut au plus 30 ;
+   - **Collecter mes publications** est désactivé ; seul **Pause** est proposé ;
+   - `chrome.alarms.getAll()` contient `linkxp-collect-resume`, prévue le lendemain peu après minuit ;
+   - relance manuelle le jour même (**Pause**, puis **Reprendre la collecte**) : aucune nouvelle requête LinkedIn, le statut revient à `daily_cap` et l'alarme du lendemain est reprogrammée ;
+   - noter les URN des posts déjà détaillés.
+4. Jour 2, après la reprise automatique :
+   - les posts détaillés le jour 1 ne sont pas redemandés (journal de la console, `tl_linkedin_collect_log`) ;
+   - le passage repart sur la suite de la file et s'arrête de nouveau à 30 requêtes s'il reste des posts ;
+   - côté plateforme : pas de doublon dans `tl_linkedin_stats`, `tl_member.linkedin_collected_at` mis à jour à chaque passage.
+5. Fin du test : `chrome.storage.local.remove('devDailyCap')` rétablit le plafond de 300.
+
+Le réglage est ignoré sur une installation du Store.
 
 ## Build et packaging
 
