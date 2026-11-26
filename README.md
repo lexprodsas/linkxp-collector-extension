@@ -84,7 +84,8 @@ Les paramètres de collecte sont dans l'objet `LINKXP_COLLECT` en tête de `coll
 | `DETAIL_DELAY_MS` | 8 000 – 15 000 | Délai aléatoire entre deux requêtes de la collecte détaillée (ms) |
 | `LONG_PAUSE_EVERY` / `LONG_PAUSE_MS` | 25 / 3 – 6 min | Pause longue toutes les 25 pages de statistiques |
 | `DAILY_REQUEST_CAP` | 300 | Requêtes LinkedIn par jour, tous passages confondus (réglable en développement, voir plus bas) |
-| `INVENTORY_MAX_PAGES` | 10 | Pages d'inventaire max (× 50 = 500 publications) |
+| `INVENTORY_WINDOW_DAYS` | 380 | L'inventaire s'arrête à la page dont la dernière activité a plus de 365 jours + 15 de marge |
+| `INVENTORY_MAX_PAGES` | 30 | Plafond de sécurité de l'inventaire (× 50 = 1 500 activités) ; atteint, il ajoute l'anomalie `inventory_truncated` au journal |
 | `MATURITY_DAYS` | 7 | Aucun post n'est détaillé avant J+7 |
 | `DETAIL_WINDOW_DAYS` | 365 | Seuls les posts des 12 derniers mois sont détaillés |
 | `REFRESH_WINDOW_DAYS` | 90 | Âge maximal d'un post pour une actualisation automatique |
@@ -96,7 +97,7 @@ Les paramètres de collecte sont dans l'objet `LINKXP_COLLECT` en tête de `coll
 
 1. **Liaison du compte** — L'utilisateur lie l'extension à son compte LinkXP via un flux device linking : l'extension demande un token temporaire à l'API, ouvre une page de validation sur `app.linkxp.net`, et reçoit les tokens d'accès en retour.
 
-2. **Inventaire** — L'extension parcourt le flux de publications LinkedIn de l'utilisateur (via un onglet LinkedIn ouvert) et envoie la liste à l'API LinkXP par lots.
+2. **Inventaire** — L'extension parcourt le flux de publications LinkedIn de l'utilisateur (via un onglet LinkedIn ouvert), du plus récent au plus ancien, jusqu'à la première page qui atteint 12 mois et 15 jours d'ancienneté, et envoie la liste à l'API LinkXP par lots.
 
 3. **File de collecte détaillée** — Seuls les posts qui en ont besoin y entrent : originaux publiés depuis 7 jours à 12 mois dont le détail est absent ou incomplet (visites de profil ou abonnés gagnés vides), les plus récents d'abord. Viennent en tête les demandes d'actualisation faites depuis l'app, en dernier les posts complets de moins de 90 jours dont les réactions + commentaires + reposts de l'inventaire ont augmenté d'au moins 15 % et de 5 depuis leur dernier détail (deux fois au plus). Un post complet qui n'a pas bougé n'est jamais recollecté.
 

@@ -19,7 +19,8 @@
 
 const LINKXP_COLLECT = {
     INVENTORY_PAGE_SIZE: 50,
-    INVENTORY_MAX_PAGES: 10,          // 500 activités au plus
+    INVENTORY_MAX_PAGES: 30,          // plafond de sécurité : 1 500 activités au plus
+    INVENTORY_WINDOW_DAYS: 365 + 15,  // l'inventaire s'arrête à la page qui atteint cette ancienneté
     INVENTORY_DELAY_MS: [3000, 5000], // entre deux requêtes de l'inventaire (quelques requêtes par passage)
     DETAIL_DELAY_MS: [8000, 15000],   // entre deux requêtes de la collecte détaillée
     LONG_PAUSE_EVERY: 25,             // pages de statistiques entre deux pauses longues
@@ -897,6 +898,18 @@ class LinkXPCollector {
             }
 
             if (!parsed.elementCount || !parsed.paginationToken) break;
+
+            // Flux du plus récent au plus ancien : la dernière activité de la page est la plus ancienne.
+            // On se fie à elle plutôt qu'à n'importe laquelle, pour qu'un vieux post épinglé en tête n'arrête rien.
+            const oldestMs = LinkXPParsers.publishedMsFromActivityUrn(parsed.publications.at(-1)?.urn || '');
+            if (oldestMs && Date.now() - oldestMs > LINKXP_COLLECT.INVENTORY_WINDOW_DAYS * DAY_MS) break;
+
+            // Plafond de sécurité atteint alors que le flux continue : fenêtre de 12 mois peut-être tronquée
+            if (page === LINKXP_COLLECT.INVENTORY_MAX_PAGES - 1) {
+                entry.anomalies.push('inventory_truncated');
+                break;
+            }
+
             token = parsed.paginationToken;
             start += parsed.elementCount;
         }
