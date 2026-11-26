@@ -448,12 +448,17 @@ function scrapeSkillsData() {
 // ========================================
 
 function setButtonLoading(button, isLoading) {
-    if (isLoading) {
-        button.dataset.label = button.textContent;
-    }
     button.disabled = isLoading;
     button.classList.toggle('loading', isLoading);
-    button.textContent = isLoading ? 'Chargement...' : (button.dataset.label || BUTTON_LABELS[button.id] || '');
+    if (isLoading) {
+        button.dataset.label = button.textContent;
+        button.textContent = 'Chargement...';
+    } else if (button.dataset.label) {
+        // Ne restaure que si le bouton était en chargement : sinon on écraserait un libellé
+        // mis à jour entre-temps (ex. « Lier au compte LinkXP » après une déliaison)
+        button.textContent = button.dataset.label;
+        delete button.dataset.label;
+    }
 }
 
 function showNotification(message, type = 'info') {
