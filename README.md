@@ -105,7 +105,21 @@ Les paramètres de collecte sont dans l'objet `LINKXP_COLLECT` en tête de `coll
 
 5. **Arrière-plan et reprise** — Le passage (file, avancement, lignes et journal pas encore envoyés) est persisté dans `chrome.storage.local.collectJob`. Les attentes longues sont découpées en tranches de 20 s pour que le service worker ne soit pas arrêté. Une collecte interrompue (service worker arrêté, Chrome fermé, veille) reprend seule après un délai ; au plafond du jour, elle reprend le lendemain (`chrome.alarms`). Jamais après un signal de blocage LinkedIn ni une pause demandée par l'utilisateur.
 
-6. **Progression** — L'état de la collecte est partagé avec la popup via `chrome.storage.local.collectState`. La collecte continue même si la popup est fermée.
+6. **Journal du déroulement** — Les reprises et les pauses longues sont journalisées avec les appels LinkedIn (`POST /linkedin/collect-log`), sous la route `collect_event` : cause dans `target`, durée dans `durationMs`, `success = 1` et aucune anomalie, pour ne pas déclencher l'alerte de collecte. Causes :
+
+   | `target` | Quand | `durationMs` |
+   |----------|-------|--------------|
+   | `resume_sw_restart` | Reprise après un arrêt du service worker, Chrome restant ouvert | Durée de l'interruption (depuis le dernier signe de vie) |
+   | `resume_browser_start` | Reprise après une fermeture de Chrome | Idem |
+   | `resume_next_day` | Reprise automatique après le plafond du jour | Depuis l'arrêt sur plafond |
+   | `resume_manual` | **Reprendre la collecte** dans la popup | Depuis l'arrêt précédent |
+   | `resume_unknown` | Reprise automatique sans cause enregistrée (ne devrait pas arriver) | Depuis le dernier appel LinkedIn |
+   | `wake_from_sleep` | Sortie de veille détectée pendant une attente | Durée de la veille |
+   | `long_pause_start` / `long_pause_end` | Début et fin d'une pause longue | Durée prévue / durée réelle |
+
+   Chrome fermé ou service worker arrêté se distinguent par `chrome.storage.session`, vidé à la fermeture de Chrome. Le dernier signe de vie (`chrome.storage.local.collectHeartbeat`) est noté toutes les 20 s pendant les attentes.
+
+7. **Progression** — L'état de la collecte est partagé avec la popup via `chrome.storage.local.collectState`. La collecte continue même si la popup est fermée.
 
 Le détail du protocole de collecte, du parsing et de la gestion des anomalies est documenté dans les commentaires de `collector.js`.
 
@@ -151,6 +165,23 @@ Une copie chargée en mode développeur peut baisser le plafond de requêtes du 
 5. Fin du test : `chrome.storage.local.remove('devDailyCap')` rétablit le plafond de 300.
 
 Le réglage est ignoré sur une installation du Store.
+
+### Tester la journalisation des reprises
+
+Pendant une collecte détaillée en cours (copie de développement ou du Store) :
+
+1. **Arrêt du service worker** : `chrome://serviceworker-internals` > LinkXP > **Stop**. La collecte reprend seule une à deux minutes plus tard ; le passage contient une ligne `collect_event` / `resume_sw_restart`.
+2. **Fermeture de Chrome** : fermer toutes les fenêtres pendant la collecte, rouvrir Chrome. Ligne `resume_browser_start`, `durationMs` proche du temps passé Chrome fermé.
+3. **Veille** : mettre l'ordinateur en veille quelques minutes pendant la collecte. Ligne `wake_from_sleep` avec la durée de la veille.
+4. **Reprise manuelle** : **Pause**, attendre, **Reprendre la collecte**. Ligne `resume_manual`.
+5. **Pauses longues** : toutes les 25 pages de statistiques, une ligne `long_pause_start` puis `long_pause_end`.
+
+Requête de lecture côté plateforme :
+```sql
+SELECT FROM_UNIXTIME(called_at), route, target, duration_ms / 1000 AS secondes
+FROM tl_linkedin_collect_log WHERE run_id = '…' ORDER BY called_at, id;
+```
+Un écart de plus de quelques minutes entre deux appels LinkedIn sans ligne `collect_event` qui l'explique signale un arrêt non détecté.
 
 ## Build et packaging
 

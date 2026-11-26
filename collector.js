@@ -73,20 +73,22 @@ function linkxpRandomBetween([min, max]) {
 /**
  * Attente découpée en tranches de 20 s, chacune suivie d'un appel d'extension léger : Chrome arrête un
  * service worker inactif au bout de 30 s, sans erreur visible. Une tranche anormalement longue signale une
- * sortie de veille : on attend alors un délai de reprise avant de rendre la main à la collecte.
+ * sortie de veille : on attend alors un délai de reprise avant de rendre la main à la collecte, et onWake
+ * reçoit la durée de la veille. Chaque tranche note un signe de vie, qui date un arrêt du service worker.
  */
-async function linkxpSleep(ms, shouldStop = () => false) {
+async function linkxpSleep(ms, shouldStop = () => false, onWake = null) {
     let deadline = Date.now() + ms;
     let last = Date.now();
 
     while (Date.now() < deadline) {
         if (shouldStop()) throw new CollectStoppedError();
         await new Promise(resolve => setTimeout(resolve, Math.min(LINKXP_COLLECT.KEEPALIVE_MS, deadline - Date.now())));
-        await chrome.runtime.getPlatformInfo();
+        await chrome.storage.local.set({ [LINKXP_HEARTBEAT_KEY]: Date.now() });
 
         const now = Date.now();
         if (now - last > LINKXP_COLLECT.KEEPALIVE_MS + 60 * 1000) {
             deadline = Math.max(deadline, now + linkxpRandomBetween(LINKXP_COLLECT.RESUME_DELAY_MS));
+            if (onWake) onWake(now - last);
         }
         last = now;
     }
@@ -455,6 +457,7 @@ async function linkxpLinkedInRequest(path, kind) {
 // ========================================
 
 const LINKXP_JOB_KEY = 'collectJob';
+const LINKXP_HEARTBEAT_KEY = 'collectHeartbeat'; // dernier signe de vie pendant une attente (durée des interruptions)
 const LINKXP_DAILY_KEY = 'collectDaily';
 
 const LINKXP_SIMULATE_KEY = 'simulateBlock';
@@ -533,6 +536,8 @@ class LinkXPCollector {
             logs: [],                     // journal pas encore envoyé
             statsSinceLongPause: 0,
             lastLinkedInCall: 0,
+            endedAt: null,                // fin du dernier essai (pause, plafond, erreur) : durée avant la reprise
+            resume: null,                 // { cause, since } : reprise à journaliser au prochain essai
             error: null,
             summary: { inventory: 0, originals: 0, detailed: 0, unavailable: 0, followers: null, anomalies: 0 },
         };
@@ -555,6 +560,23 @@ class LinkXPCollector {
         this.stopRequested = true;
     }
 
+    /**
+     * Événement de déroulement (reprise, veille, pause longue), journalisé avec les appels LinkedIn sous la
+     * route collect_event : cause dans target, durée dans durationMs. Ni échec ni anomalie : pas d'alerte.
+     */
+    logEvent(cause, durationMs = 0) {
+        this.logs.push({
+            route: 'collect_event',
+            target: cause,
+            status: 0,
+            durationMs: Math.max(0, Math.round(durationMs)),
+            success: true,
+            error: null,
+            anomalies: [],
+            calledAt: Date.now(),
+        });
+    }
+
     async saveJob(status = null) {
         if (status) this.job.status = status;
         await chrome.storage.local.set({ [LINKXP_JOB_KEY]: this.job });
@@ -567,6 +589,11 @@ class LinkXPCollector {
     async run() {
         let status = 'done';
         try {
+            const resume = this.job.resume;
+            if (resume) {
+                this.logEvent(`resume_${resume.cause}`, resume.since ? Date.now() - resume.since : 0);
+                this.job.resume = null;
+            }
             await this.saveJob('running');
             this.tabId = await this.findLinkedInTab();
 
@@ -587,6 +614,7 @@ class LinkXPCollector {
                 : status === 'error' ? error.message : null;
         }
 
+        this.job.endedAt = Date.now();
         await this.flushLogs();
         await this.saveJob(status);
         return { status, error: this.job.error, summary: this.job.summary, coverage: this.job.coverage };
@@ -716,7 +744,10 @@ class LinkXPCollector {
                 await this.saveJob();
                 const pauseMs = linkxpRandomBetween(LINKXP_COLLECT.LONG_PAUSE_MS);
                 this.progress('details', `Pause de quelques minutes (${position}/${job.queueTotal})…`, position, job.queueTotal, await this.estimate(pauseMs));
-                await linkxpSleep(pauseMs, () => this.stopRequested);
+                this.logEvent('long_pause_start', pauseMs); // durée prévue
+                const pauseStart = Date.now();
+                await linkxpSleep(pauseMs, () => this.stopRequested, gap => this.logEvent('wake_from_sleep', gap));
+                this.logEvent('long_pause_end', Date.now() - pauseStart); // durée réelle
             }
         }
     }
@@ -744,7 +775,7 @@ class LinkXPCollector {
         const wait = linkxpRandomBetween(this.delay);
         const elapsed = Date.now() - this.job.lastLinkedInCall;
         if (this.job.lastLinkedInCall && elapsed < wait) {
-            await linkxpSleep(wait - elapsed);
+            await linkxpSleep(wait - elapsed, () => false, gap => this.logEvent('wake_from_sleep', gap));
         }
     }
 

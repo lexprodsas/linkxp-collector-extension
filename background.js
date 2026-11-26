@@ -521,6 +521,15 @@ async function resumeCollection(auto = false) {
         return false;
     }
 
+    // Cause journalisée au début du prochain essai (LXP-51). Interruption : posée au démarrage du service worker.
+    if (!auto) {
+        job.resume = { cause: 'manual', since: job.endedAt || null };
+    } else if (job.status === 'daily_cap') {
+        job.resume = { cause: 'next_day', since: job.endedAt || null };
+    } else if (!job.resume) {
+        job.resume = { cause: 'unknown', since: job.lastLinkedInCall || null };
+    }
+
     try {
         await backgroundAuth.getValidAccessToken();
     } catch (error) {
@@ -562,11 +571,23 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // Au démarrage du service worker (Chrome relancé, sortie de veille, arrêt pour inactivité) : une collecte
 // « en cours » a été interrompue et reprend seule après un délai ; au plafond du jour, elle reprend le lendemain
 (async () => {
+    // chrome.storage.session est vidé à la fermeture de Chrome : vide ici, c'est Chrome qui vient de démarrer ;
+    // sinon, c'est le service worker seul qui a été arrêté puis relancé
+    const { swStarted } = await chrome.storage.session.get('swStarted');
+    await chrome.storage.session.set({ swStarted: Date.now() });
+
     const job = await LinkXPCollector.loadJob();
     if (activeCollector) {
         return;
     }
     if (job?.status === 'running') {
+        // Plusieurs redémarrages avant la reprise : on garde la première interruption
+        if (!job.resume) {
+            const { [LINKXP_HEARTBEAT_KEY]: heartbeat } = await chrome.storage.local.get(LINKXP_HEARTBEAT_KEY);
+            const since = Math.max(heartbeat || 0, job.lastLinkedInCall || 0) || null;
+            job.resume = { cause: swStarted ? 'sw_restart' : 'browser_start', since };
+            await chrome.storage.local.set({ collectJob: job });
+        }
         await scheduleResume(Date.now() + linkxpRandomBetween(LINKXP_COLLECT.RESUME_DELAY_MS));
         await setCollectState({ running: true, status: 'running', message: 'Collecte interrompue : reprise automatique dans un instant…' });
         return;
