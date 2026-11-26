@@ -61,6 +61,13 @@ h1 {
     color: var(--primary);
 }
 
+.btn.open-app-btn {
+    width: auto;
+    margin: 10px 0 0;
+    padding: 6px 14px;
+    font-size: 13px;
+}
+
 h2 {
     font-size: 14px;
     font-weight: 600;

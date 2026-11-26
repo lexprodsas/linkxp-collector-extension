@@ -37,7 +37,7 @@ L'extension ne publie rien, ne modifie rien et n'interagit pas avec LinkedIn au 
 - `LinkXPCollector` : orchestration d'un passage de collecte (profil → abonnés → inventaire → file de collecte détaillée traitée post par post), persisté pour reprendre après une interruption
 - `linkxpLinkedInRequest()` : fonction injectée dans un onglet LinkedIn via `chrome.scripting` pour exécuter les requêtes avec la session de l'utilisateur
 
-**`popup.js`** — Interface utilisateur. Actions : lier/délier le compte LinkXP, collecter les publications, mettre en pause / reprendre la collecte, collecter les compétences. Affiche la progression et la couverture (« statistiques détaillées pour X de vos Y posts ») en temps réel via `chrome.storage.onChanged`.
+**`popup.js`** — Interface utilisateur. Actions : ouvrir l'app LinkXP (onglet existant réutilisé), lier/délier le compte LinkXP, collecter les publications, mettre en pause / reprendre la collecte, collecter les compétences. Affiche la progression et la couverture (« statistiques détaillées pour X de vos Y posts ») en temps réel via `chrome.storage.onChanged`.
 
 ## Installation
 

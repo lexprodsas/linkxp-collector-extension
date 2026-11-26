@@ -4,6 +4,9 @@ const toggleCollectBtn = document.getElementById('toggleCollectBtn');
 const collectStatus = document.getElementById('collectStatus');
 const linkAccountBtn = document.getElementById('linkAccountBtn');
 const authStatus = document.getElementById('authStatus');
+const openAppBtn = document.getElementById('openAppBtn');
+
+const APP_URL = 'https://app.linkxp.net/';
 
 const BUTTON_LABELS = {
     getPublicationsBtn: 'Collecter mes publications',
@@ -48,7 +51,7 @@ async function linkAccount() {
         const deviceData = await sendMessageToBackground('initDeviceLinking');
 
         // Étape 2: Ouvrir la page de validation
-        const validationUrl = `https://app.linkxp.net${deviceData.validation_url}`;
+        const validationUrl = new URL(deviceData.validation_url, APP_URL).href;
         chrome.tabs.create({ url: validationUrl, active: true });
 
         showNotification('Page ouverte ! Connectez-vous et validez la liaison.', 'success');
@@ -62,7 +65,24 @@ async function linkAccount() {
     }
 }
 
+// Ouvre l'app LinkXP : réutilise un onglet déjà ouvert plutôt que d'en créer un nouveau
+async function openApp() {
+    try {
+        const [existing] = await chrome.tabs.query({ url: APP_URL + '*' });
+        if (existing) {
+            await chrome.tabs.update(existing.id, { active: true });
+            await chrome.windows.update(existing.windowId, { focused: true });
+        } else {
+            await chrome.tabs.create({ url: APP_URL, active: true });
+        }
+        window.close();
+    } catch (error) {
+        showNotification('Erreur: ' + error.message, 'error');
+    }
+}
+
 function setupEventListeners() {
+    openAppBtn.addEventListener('click', openApp);
     getSkillsBtn.addEventListener('click', collectSkillsOnly);
     getPublicationsBtn.addEventListener('click', collectPublications);
     toggleCollectBtn.addEventListener('click', toggleCollection);
