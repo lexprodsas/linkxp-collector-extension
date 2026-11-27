@@ -156,22 +156,61 @@ const LinkXPParsers = {
         return item ? item.followerCount : null;
     },
 
-    mediaTypeFromContent(update) {
+    // Formats reconnus (LXP-58). Un type absent de cette liste reste « non connu » (null) : il n'est jamais
+    // classé par défaut, et le moteur l'écarte des comparaisons de format. Il est signalé dans le journal
+    // (anomalie media_unknown_<type>) pour être ajouté ici une fois identifié.
+    MEDIA_TYPES: {
+        ImageComponent: 'image',
+        LinkedInVideoComponent: 'video',
+        ExternalVideoComponent: 'video',
+        DocumentComponent: 'document',
+        ArticleComponent: 'article',
+        PollComponent: 'poll',
+        EventComponent: 'event',
+        CelebrationComponent: 'celebration',
+        JobComponent: 'job',
+    },
+
+    // Type brut du contenu : reshare, none (pas de bloc de contenu) ou le nom du composant LinkedIn
+    contentType(update) {
         if (update.resharedUpdate || update['*resharedUpdate']) return 'reshare';
-        const type = (update.content?.$type || '').split('.').pop();
-        const map = {
-            ImageComponent: 'image',
-            LinkedInVideoComponent: 'video',
-            ExternalVideoComponent: 'video',
-            DocumentComponent: 'document',
-            ArticleComponent: 'article',
-            PollComponent: 'poll',
-            EventComponent: 'event',
-            CelebrationComponent: 'celebration',
-            JobComponent: 'job',
-        };
-        if (!type) return 'text';
-        return map[type] || type.replace(/Component$/, '').replace(/[A-Z]/g, (c, i) => (i ? '_' : '') + c.toLowerCase()).slice(0, 32);
+        if (!update.content) return 'none';
+        return (update.content.$type || '').split('.').pop() || 'untyped';
+    },
+
+    /**
+     * Formats du dernier inventaire, pour vérifier la détection sur un compte de test (LXP-58), gardé dans
+     * collectJob.formats : par type brut LinkedIn et format détecté, nombre de publications et trois exemples
+     * à ouvrir (https://www.linkedin.com/feed/update/<urn>/).
+     */
+    formatsReport(formats) {
+        const report = {};
+        const seen = new Set();
+        for (const f of formats) {
+            if (seen.has(f.urn)) continue;
+            seen.add(f.urn);
+            const key = `${f.contentType} → ${f.mediaType ?? 'non connu'}`;
+            const entry = report[key] || (report[key] = { contentType: f.contentType, mediaType: f.mediaType, originals: 0, reposts: 0, samples: [] });
+            entry[f.type === 'repost' ? 'reposts' : 'originals']++;
+            if (entry.samples.length < 3) entry.samples.push(f.urn);
+        }
+        return report;
+    },
+
+    // Format envoyé à l'API, ou null s'il n'est pas connu
+    mediaTypeFromContent(update, text = '') {
+        const type = LinkXPParsers.contentType(update);
+        if (type === 'reshare') return 'reshare';
+        // Texte seul : pas de bloc de contenu, mais un texte. Ni l'un ni l'autre : post illisible, pas « texte »
+        if (type === 'none') return text ? 'text' : null;
+        // Carte générique (offre d'emploi, page entreprise, profil, groupe…) : offre d'emploi seulement si elle
+        // y renvoie, vérifié sur des republications d'annonces ; les autres cartes restent non connues
+        if (type === 'EntityComponent') return LinkXPParsers.isJobCard(update.content) ? 'job' : null;
+        return LinkXPParsers.MEDIA_TYPES[type] || null;
+    },
+
+    isJobCard(content) {
+        return /\/jobs\/view\/|jobPosting/i.test(JSON.stringify(content || {}));
     },
 
     /**
@@ -183,6 +222,7 @@ const LinkXPParsers = {
         const byUrn = new Map(included.filter(i => i.entityUrn).map(i => [i.entityUrn, i]));
         const elementUrns = body?.data?.['*elements'] || [];
         const publications = [];
+        const formats = [];     // type brut et format détecté par publication : contrôle local, pas envoyé
         const anomalies = new Set();
         let anomalyTarget = null;
         const flag = (code, urn) => {
@@ -221,13 +261,20 @@ const LinkXPParsers = {
                 && Date.now() - publishedMs < 365 * DAY_MS) flag('impressions_missing', urn);
             if (!isRepost && !text && !update.content) flag('empty_post', urn);
 
+            const contentType = LinkXPParsers.contentType(update);
+            const mediaType = LinkXPParsers.mediaTypeFromContent(update, text);
+            if (mediaType === null && contentType !== 'none') {
+                flag(`media_unknown_${contentType.toLowerCase().replace(/[^a-z0-9]/g, '')}`.slice(0, 64), urn);
+            }
+            formats.push({ urn, contentType, mediaType, type: isRepost ? 'repost' : 'original' });
+
             publications.push({
                 urn,
                 type: isRepost ? 'repost' : 'original',
                 text,
                 publishedDate: publishedMs ? new Date(publishedMs).toISOString() : null,
                 shareUrn: /^urn:li:(share|ugcPost):\d+$/.test(shareUrn || '') ? shareUrn : null,
-                mediaType: LinkXPParsers.mediaTypeFromContent(update),
+                mediaType,
                 hasLink: LinkXPParsers.hasExternalUrlInText(text) || LinkXPParsers.isExternalUrl(articleUrl),
                 reactions: counts?.numLikes ?? null,
                 comments: counts?.numComments ?? null,
@@ -239,6 +286,7 @@ const LinkXPParsers = {
 
         return {
             publications,
+            formats,
             paginationToken: body?.data?.metadata?.paginationToken || null,
             elementCount: elementUrns.length,
             anomalies: [...anomalies],
@@ -670,6 +718,7 @@ class LinkXPCollector {
         const publications = await this.fetchInventory(me);
         summary.inventory = publications.length;
         summary.originals = publications.filter(p => p.type === 'original').length;
+        this.job.formats = LinkXPParsers.formatsReport(this.inventoryFormats || []);
 
         // État lu avant l'envoi de l'inventaire : la file compare les compteurs actuels à ceux du dernier détail
         const state = (await this.api.apiRequest('GET', '/linkedin/publications/state'))?.data || [];
@@ -922,6 +971,7 @@ class LinkXPCollector {
             entry.target = parsed.anomalyTarget;
             if (page === 0 && parsed.elementCount === 0) entry.anomalies.push('inventory_empty');
 
+            this.inventoryFormats = [...(this.inventoryFormats || []), ...parsed.formats];
             for (const pub of parsed.publications) {
                 if (seen.has(pub.urn)) {
                     // Une même activité deux fois : on garde la première, mais on le signale

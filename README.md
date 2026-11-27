@@ -111,6 +111,8 @@ Les paramètres de collecte sont dans l'objet `LINKXP_COLLECT` en tête de `coll
 
 2. **Inventaire** — L'extension parcourt le flux de publications LinkedIn de l'utilisateur (via un onglet LinkedIn ouvert), du plus récent au plus ancien, jusqu'à la première page qui atteint 12 mois et 15 jours d'ancienneté, et envoie la liste à l'API LinkXP par lots.
 
+   **Format des publications** — Déduit du type du bloc de contenu LinkedIn (`LinkXPParsers.MEDIA_TYPES`) : `image`, `video`, `document`, `article`, `poll`, `event`, `celebration`, `job` ; `text` sans bloc de contenu mais avec un texte ; `reshare` pour un repartage commenté. `EntityComponent` est une carte générique (offre d'emploi, page entreprise, profil…) : `job` seulement si elle renvoie à une offre d'emploi (`/jobs/view/` ou `jobPosting`), cas vérifié sur des republications d'annonces ; les autres cartes restent non connues. Un type absent de la liste, ou un post sans texte ni contenu, reste « non connu » (`mediaType: null`) : il n'est jamais classé par défaut, et le moteur l'écarte des comparaisons de format. Un type inconnu est signalé dans le journal par l'anomalie `media_unknown_<type>` (ex. `media_unknown_entitycomponent`), pour l'ajouter à la liste une fois identifié.
+
 3. **File de collecte détaillée** — Seuls les posts qui en ont besoin y entrent : originaux publiés depuis 7 jours à 12 mois dont le détail est absent ou incomplet (visites de profil ou abonnés gagnés vides), les plus récents d'abord. Viennent en tête les demandes d'actualisation faites depuis l'app, en dernier les posts complets de moins de 90 jours dont les réactions + commentaires + reposts de l'inventaire ont augmenté d'au moins 15 % et de 5 depuis leur dernier détail (deux fois au plus). Un post complet qui n'a pas bougé n'est jamais recollecté.
 
 4. **Statistiques détaillées** — Pour chaque post de la file : page de statistiques, puis commentaires (lus une fois, relus seulement si leur total a changé). Chaque post est envoyé à l'API dès qu'il est collecté. Un post en échec trois fois de suite est marqué indisponible et sort de la file.
@@ -215,6 +217,18 @@ Compte de test lié, une collecte terminée :
    Popup : « Votre compte LinkXP a été supprimé… », compte non lié.
 3. **Pendant une collecte** : envoyer le message pendant la collecte détaillée. Elle s'arrête après le post en cours, puis `collectJob` est effacé.
 4. **Déliaison manuelle** : **Délier le compte** dans la popup efface aussi `collectJob` et `collectState` (« Aucune collecte pour le moment »).
+
+### Vérifier la détection des formats
+
+Sur un compte de test qui a au moins un post de chaque format (image, texte seul, sondage, carrousel, document, offre d'emploi, événement, célébration), après une collecte :
+
+1. Console du service worker :
+   ```js
+   console.table((await chrome.storage.local.get('collectJob')).collectJob.formats)
+   ```
+   Une ligne par couple « type LinkedIn → format détecté », avec le nombre de posts et trois URN d'exemple. Ouvrir un exemple : `https://www.linkedin.com/feed/update/<urn>/`.
+2. Pour chaque format, vérifier que le post ouvert est bien de ce format.
+3. Une ligne `… → non connu` donne le type LinkedIn d'un format pas encore reconnu : l'ajouter à `MEDIA_TYPES` (et son libellé côté plateforme, `PublicationAnalyzer::MEDIA_LABELS`) s'il doit compter comme un format.
 
 ### Tester la journalisation des reprises
 
