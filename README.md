@@ -24,8 +24,6 @@ L'extension ne publie rien, ne modifie rien et n'interagit pas avec LinkedIn au 
 ├── popup.js             # Logique popup — liaison compte, déclenchement collecte, collecte compétences
 ├── styles.css           # Styles de la popup
 ├── icons/               # Icônes de l'extension (16, 48, 128 px — PNG + SVG source)
-├── store/               # Fiche du Chrome Web Store (textes, permissions, données déclarées) et
-│                        #   règles de confidentialité à publier ; non inclus dans le paquet
 ├── .gitignore
 └── README.md
 ```
@@ -251,7 +249,7 @@ Un écart de plus de quelques minutes entre deux appels LinkedIn sans ligne `col
 
 Pas de build nécessaire. L'extension est distribuée uniquement par le Chrome Web Store. Pour publier une nouvelle version :
 
-1. Mettre à jour `version` dans `manifest.json`. Si les permissions ou les données envoyées changent : mettre à jour `store/fiche-chrome-web-store.md` et `store/regles-confidentialite.html`, publier la page de confidentialité, puis reporter la fiche dans le tableau de bord (onglets Fiche et Confidentialité), en suivant la liste « Avant chaque soumission » de la fiche
+1. Mettre à jour `version` dans `manifest.json`. Si les permissions ou les données envoyées changent : mettre à jour la page de règles de confidentialité (https://app.linkxp.net/regles-confidentialite) et l'onglet « Pratiques en matière de confidentialité » du tableau de bord du Store (justification des permissions, données déclarées)
 2. Créer le paquet (retire le champ `key` du manifest et n'inclut que les fichiers de l'extension) :
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\package.ps1
