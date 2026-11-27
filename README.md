@@ -97,6 +97,16 @@ Les paramètres de collecte sont dans l'objet `LINKXP_COLLECT` en tête de `coll
 
 1. **Liaison du compte** — L'utilisateur lie l'extension à son compte LinkXP via un flux device linking : l'extension demande un token temporaire à l'API, ouvre une page de validation sur `app.linkxp.net`, et reçoit les tokens d'accès en retour.
 
+   **Déliaison** — Manuelle (popup), demandée par l'app à la suppression du compte, ou constatée sur un refus de l'API : `403 DEVICE_REVOKED` sur un appel, ou refresh token refusé (`401`/`403` sur `/auth/refresh`). Un `401` sur un appel déclenche d'abord un refresh forcé et un nouvel essai. Une panne réseau ou un `5xx` au refresh ne délie pas. La déliaison efface les tokens et les données de collecte du compte (`collectJob` et ses lignes pas encore envoyées, `collectState`, réglage de collecte automatique) : rien ne part vers un compte lié ensuite. Le compteur du plafond du jour est gardé : il protège le compte LinkedIn. Une collecte en cours s'arrête au prochain point d'arrêt, puis ses données sont effacées. Hors déliaison manuelle, la popup explique la cause une fois à son ouverture.
+
+   Message de l'app à la suppression du compte (`externally_connectable`, depuis `app.linkxp.net`) :
+   ```js
+   chrome.runtime.sendMessage(EXTENSION_ID, { type: 'LINKXP_UNLINK', deviceId }, response => {
+       // response.data.unlinked : true si cet appareil était lié au compte supprimé
+   });
+   ```
+   `deviceId` est celui renvoyé par `LINKXP_PING` pour le compte supprimé : l'extension ne se délie que s'il correspond au sien, pour qu'un autre compte ouvert dans le même navigateur ne la délie pas. Sans ce message (extension fermée, autre navigateur), la déliaison a lieu au premier appel refusé, à condition que l'app révoque les appareils du compte (`tl_device_tokens`).
+
 2. **Inventaire** — L'extension parcourt le flux de publications LinkedIn de l'utilisateur (via un onglet LinkedIn ouvert), du plus récent au plus ancien, jusqu'à la première page qui atteint 12 mois et 15 jours d'ancienneté, et envoie la liste à l'API LinkXP par lots.
 
 3. **File de collecte détaillée** — Seuls les posts qui en ont besoin y entrent : originaux publiés depuis 7 jours à 12 mois dont le détail est absent ou incomplet (visites de profil ou abonnés gagnés vides), les plus récents d'abord. Viennent en tête les demandes d'actualisation faites depuis l'app, en dernier les posts complets de moins de 90 jours dont les réactions + commentaires + reposts de l'inventaire ont augmenté d'au moins 15 % et de 5 depuis leur dernier détail (deux fois au plus). Un post complet qui n'a pas bougé n'est jamais recollecté.
@@ -185,6 +195,24 @@ Copie chargée en mode développeur, compte lié, onglet LinkedIn ouvert :
 4. Désactiver la collecte automatique dans la page compte de l'app : la popup affiche « Collecte automatique désactivée », `maybeAutoCollect()` répond `désactivée dans le compte LinkXP`.
 5. `chrome.alarms.getAll()` contient `linkxp-auto-collect` (toutes les 60 min), y compris après un redémarrage de Chrome.
 6. Fin du test : `chrome.storage.local.remove('devAutoCollectIntervalMinutes')`.
+
+### Tester la déliaison
+
+Compte de test lié, une collecte terminée :
+
+1. **Appareil révoqué côté plateforme** : noter le `deviceId` (`chrome.storage.local.get('linkxp_device_id')` dans la console du service worker), puis en base
+   ```sql
+   UPDATE tl_device_tokens SET is_revoked = 1 WHERE device_id = '…';
+   ```
+   Ouvrir la popup : elle lit le réglage de collecte automatique, reçoit `403 DEVICE_REVOKED`, passe à « Compte non lié » et affiche « LinkXP a révoqué cette extension… ». `chrome.storage.local.get(null)` : plus de tokens, ni `collectJob`, ni `collectState` ; `collectDaily` est gardé.
+2. **Message de l'app** : relier l'extension, puis depuis la console d'une page `app.linkxp.net` (ID de l'extension dans `chrome://extensions`)
+   ```js
+   chrome.runtime.sendMessage('<ID>', { type: 'LINKXP_UNLINK', deviceId: 'autre' }, console.log)   // unlinked: false, rien ne change
+   chrome.runtime.sendMessage('<ID>', { type: 'LINKXP_UNLINK', deviceId: '<deviceId>' }, console.log) // unlinked: true
+   ```
+   Popup : « Votre compte LinkXP a été supprimé… », compte non lié.
+3. **Pendant une collecte** : envoyer le message pendant la collecte détaillée. Elle s'arrête après le post en cours, puis `collectJob` est effacé.
+4. **Déliaison manuelle** : **Délier le compte** dans la popup efface aussi `collectJob` et `collectState` (« Aucune collecte pour le moment »).
 
 ### Tester la journalisation des reprises
 

@@ -10,6 +10,8 @@ class BackgroundLinkXPAuth {
             refreshToken: 'linkxp_refresh_token',
             tokenExpires: 'linkxp_token_expires'
         };
+        // Appelé quand l'API refuse l'appareil (compte supprimé, appareil révoqué) : déliaison complète
+        this.onRevoked = null;
     }
 
     getFullUrl(endpoint) {
@@ -119,6 +121,12 @@ class BackgroundLinkXPAuth {
                 })
             });
 
+            // Refresh token refusé (révoqué, expiré, compte supprimé) : la liaison est perdue
+            if (response.status === 401 || response.status === 403) {
+                await this.revoked('refresh_rejected');
+                throw new Error(`Erreur refresh: ${response.status}`);
+            }
+            // Autre échec (serveur indisponible) : liaison conservée, nouvel essai au prochain appel
             if (!response.ok) {
                 throw new Error(`Erreur refresh: ${response.status}`);
             }
@@ -132,14 +140,19 @@ class BackgroundLinkXPAuth {
             }
         } catch (error) {
             console.error('Erreur refresh token:', error);
-            await this.clearTokens();
             throw error;
         }
     }
 
+    async revoked(reason) {
+        await this.clearTokens();
+        if (this.onRevoked) await this.onRevoked(reason);
+    }
+
     // Appel authentifié à l'API LinkXP (une nouvelle tentative après 60 s si la limite de débit est atteinte,
     // attente découpée pour que le service worker ne soit pas arrêté entre-temps)
-    async apiRequest(method, endpoint, body = null, retryOn429 = true) {
+    // Appareil refusé (403 DEVICE_REVOKED) : déliaison ; jeton refusé (401) : un refresh forcé, puis un nouvel essai
+    async apiRequest(method, endpoint, body = null, retryOn429 = true, retryOn401 = true) {
         const accessToken = await this.getValidAccessToken();
         const options = {
             method,
@@ -156,10 +169,22 @@ class BackgroundLinkXPAuth {
 
         if (response.status === 429 && retryOn429) {
             await linkxpSleep(61000);
-            return this.apiRequest(method, endpoint, body, false);
+            return this.apiRequest(method, endpoint, body, false, retryOn401);
         }
         if (!response.ok) {
             const error = await response.json().catch(() => ({}));
+            if (response.status === 403 && error.code === 'DEVICE_REVOKED') {
+                await this.revoked('device_revoked');
+                throw new Error('DEVICE_LINKING_REQUIRED');
+            }
+            if (response.status === 401 && retryOn401) {
+                try {
+                    await this.refreshAccessToken();
+                } catch (refreshError) {
+                    throw new Error('DEVICE_LINKING_REQUIRED');
+                }
+                return this.apiRequest(method, endpoint, body, retryOn429, false);
+            }
             throw new Error(error.message || `Erreur ${response.status}`);
         }
 
@@ -210,7 +235,9 @@ class BackgroundLinkXPAuth {
         try {
             return await this.refreshAccessToken();
         } catch (error) {
-            throw new Error('DEVICE_LINKING_REQUIRED');
+            // Refresh token refusé (tokens effacés) : liaison à refaire ; sinon panne passagère, liaison conservée
+            if (!(await this.getStoredTokens()).refreshToken) throw new Error('DEVICE_LINKING_REQUIRED');
+            throw new Error('LinkXP momentanément injoignable, réessayez dans quelques minutes.');
         }
     }
 
@@ -234,7 +261,8 @@ class BackgroundLinkXPAuth {
             await this.getValidAccessToken();
             return true;
         } catch (error) {
-            return false;
+            // LinkXP injoignable : toujours liée tant que le refresh token n'a pas été refusé
+            return error.message !== 'DEVICE_LINKING_REQUIRED';
         }
     }
 
@@ -244,28 +272,10 @@ class BackgroundLinkXPAuth {
     }
 
     async syncSkills(skills) {
-        const accessToken = await this.getValidAccessToken();
-
-        const payload = {
+        return this.apiRequest('POST', '/linkedin/profile', {
             skills: skills,
             collectedAt: new Date().toISOString()
-        };
-
-        const response = await fetch(this.getFullUrl('/linkedin/profile'), {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${accessToken}`,
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify(payload)
         });
-
-        if (!response.ok) {
-            const error = await response.json();
-            throw new Error(error.message || `Erreur ${response.status}`);
-        }
-
-        return await response.json();
     }
 }
 
@@ -319,7 +329,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     return;
 
                 case 'clearTokens':
-                    await backgroundAuth.clearTokens();
+                    // Déliaison depuis la popup : tokens et données de collecte du compte effacés
+                    await unlinkDevice('manual');
                     sendResponse({ success: true });
                     return;
 
@@ -392,6 +403,21 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
         return true;
     }
 
+    // Suppression du compte (LXP-102) : l'app demande la déliaison de cet appareil. Seulement s'il s'agit bien de
+    // l'appareil lié au compte supprimé (deviceId renvoyé par LINKXP_PING) : un autre compte ouvert dans ce
+    // navigateur ne délie pas l'extension d'un autre membre.
+    if (message.type === 'LINKXP_UNLINK') {
+        (async () => {
+            const deviceId = await backgroundAuth.getDeviceId();
+            const unlinked = !!deviceId && message.deviceId === deviceId;
+            if (unlinked) {
+                await unlinkDevice('account_deleted');
+            }
+            sendResponse({ success: true, data: { unlinked } });
+        })();
+        return true;
+    }
+
     // Écran de constats : ouvre la popup et y met en évidence le bouton à utiliser (link, relink ou collect)
     if (message.type === 'LINKXP_OPEN_POPUP') {
         (async () => {
@@ -439,6 +465,38 @@ function setCollectState(patch, replace = false) {
     }).catch(error => console.error('Erreur état de collecte:', error));
     return collectStateQueue;
 }
+
+// ========================================
+// Déliaison (LXP-102) : manuelle, compte supprimé (message de l'app) ou appareil refusé par l'API.
+// Tokens et données de collecte du compte effacés : rien ne part vers un autre compte lié ensuite.
+// Le compteur du plafond du jour est gardé : il protège le compte LinkedIn, pas le compte LinkXP.
+// ========================================
+
+const LINKXP_ACCOUNT_DATA_KEYS = ['collectJob', 'collectState', 'popupFocus'];
+let wipeAfterRun = false;
+
+async function wipeAccountData() {
+    await collectStateQueue;
+    await chrome.storage.local.remove([...LINKXP_ACCOUNT_DATA_KEYS, AUTO_COLLECT_SETTINGS_KEY, LAST_COLLECT_KEY, LINKXP_HEARTBEAT_KEY]);
+}
+
+async function unlinkDevice(reason) {
+    await chrome.alarms.clear(RESUME_ALARM);
+    await backgroundAuth.clearTokens();
+    // Affiché une fois par la popup (sauf déliaison manuelle, déjà confirmée à l'écran)
+    if (reason !== 'manual') {
+        await chrome.storage.local.set({ unlinkNotice: { reason, at: Date.now() } });
+    }
+    // Passage en cours : arrêté au prochain point d'arrêt, données effacées une fois l'état final écrit
+    if (activeCollector) {
+        activeCollector.requestStop();
+        wipeAfterRun = true;
+        return;
+    }
+    await wipeAccountData();
+}
+
+backgroundAuth.onRevoked = reason => unlinkDevice(reason);
 
 // Lendemain, peu après minuit : le plafond de requêtes est remis à zéro
 function nextDayResumeTime() {
@@ -499,7 +557,13 @@ function runCollector(collector) {
             });
         })
         .catch(error => setCollectState({ running: false, status: 'error', finishedAt: Date.now(), ok: false, error: error.message, message: error.message }))
-        .finally(() => { activeCollector = null; });
+        .finally(async () => {
+            activeCollector = null;
+            if (wipeAfterRun) {
+                wipeAfterRun = false;
+                await wipeAccountData();
+            }
+        });
 }
 
 // Nouveau passage : profil, inventaire, puis file de collecte détaillée reconstruite.
@@ -554,7 +618,7 @@ async function resumeCollection(auto = false) {
         await backgroundAuth.getValidAccessToken();
     } catch (error) {
         await chrome.storage.local.set({ collectJob: { ...job, status: 'error', error: error.message } });
-        await setCollectState({ running: false, status: 'error', ok: false, error: error.message, message: 'Liaison requise : liez votre compte, puis reprenez la collecte.' });
+        await setCollectState({ running: false, status: 'error', ok: false, error: error.message, message: error.message === 'DEVICE_LINKING_REQUIRED' ? 'Liaison requise : liez votre compte, puis reprenez la collecte.' : error.message });
         throw error;
     }
     await chrome.alarms.clear(RESUME_ALARM);

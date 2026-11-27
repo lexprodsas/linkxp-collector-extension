@@ -463,7 +463,7 @@ function setButtonLoading(button, isLoading) {
     }
 }
 
-function showNotification(message, type = 'info') {
+function showNotification(message, type = 'info', durationMs = 3000) {
     const notification = document.createElement('div');
     notification.className = `notification ${type}`;
     notification.textContent = message;
@@ -472,7 +472,7 @@ function showNotification(message, type = 'info') {
 
     setTimeout(() => {
         notification.remove();
-    }, 3000);
+    }, durationMs);
 }
 
 // Bouton mis en évidence quand la popup est ouverte depuis l'écran de constats (ou juste après, à la main)
@@ -519,8 +519,27 @@ async function renderAutoCollectInfo() {
         }
         autoCollectInfo.hidden = false;
     } catch (error) {
-        // Réglage illisible (API indisponible) : on n'affiche rien plutôt qu'une information fausse
+        // Appareil refusé par l'API pendant la lecture du réglage : extension déliée, on l'affiche tout de suite
+        if (error.message === 'DEVICE_LINKING_REQUIRED') {
+            await updateAuthStatus();
+            await showUnlinkNotice();
+        }
+        // Sinon (API indisponible) : rien plutôt qu'une information fausse
     }
+}
+
+// Déliaison faite par LinkXP (compte supprimé, appareil révoqué) : expliquée une fois à l'ouverture
+const UNLINK_MESSAGES = {
+    account_deleted: 'Votre compte LinkXP a été supprimé : l\'extension est déliée et ses données de collecte effacées.',
+    device_revoked: 'LinkXP a révoqué cette extension : elle est déliée. Liez-la de nouveau pour reprendre la collecte.',
+    refresh_rejected: 'La liaison avec LinkXP a expiré ou a été révoquée : liez de nouveau l\'extension.',
+};
+
+async function showUnlinkNotice() {
+    const { unlinkNotice } = await chrome.storage.local.get('unlinkNotice');
+    if (!unlinkNotice) return;
+    await chrome.storage.local.remove('unlinkNotice');
+    showNotification(UNLINK_MESSAGES[unlinkNotice.reason] || 'Extension déliée de LinkXP.', 'warning', 8000);
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
@@ -532,6 +551,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     renderCollectState(collectState);
     await applyPopupFocus();
     renderAutoCollectInfo();
+    showUnlinkNotice();
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
