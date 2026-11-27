@@ -124,7 +124,9 @@ class BackgroundLinkXPAuth {
             // Refresh token refusé (révoqué, expiré, compte supprimé) : la liaison est perdue
             if (response.status === 401 || response.status === 403) {
                 await this.revoked('refresh_rejected');
-                throw new Error(`Erreur refresh: ${response.status}`);
+                const rejected = new Error(`Erreur refresh: ${response.status}`);
+                rejected.expected = true; // déliaison attendue, pas une erreur de l'extension
+                throw rejected;
             }
             // Autre échec (serveur indisponible) : liaison conservée, nouvel essai au prochain appel
             if (!response.ok) {
@@ -139,7 +141,11 @@ class BackgroundLinkXPAuth {
                 throw new Error(data.message || 'Erreur refresh');
             }
         } catch (error) {
-            console.error('Erreur refresh token:', error);
+            if (error.expected) {
+                console.info('Refresh token refusé par LinkXP : extension déliée');
+            } else {
+                console.error('Erreur refresh token:', error);
+            }
             throw error;
         }
     }
@@ -364,7 +370,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     sendResponse({ success: false, error: 'Action inconnue' });
             }
         } catch (error) {
-            console.error('Erreur background:', error);
+            // Compte non lié ou délié : cas attendu, renvoyé à la popup qui l'affiche ; pas une erreur de l'extension
+            if (error.message === 'DEVICE_LINKING_REQUIRED') {
+                console.info(`Action ${request.action} : compte non lié`);
+            } else {
+                console.error('Erreur background:', error);
+            }
             sendResponse({ success: false, error: error.message });
         }
     })();
