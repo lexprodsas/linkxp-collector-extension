@@ -336,6 +336,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     sendResponse({ success: true, data: { started: await resumeCollection() } });
                     break;
 
+                case 'getAutoCollectInfo': {
+                    // Popup : réglage à jour et date de la prochaine collecte automatique
+                    const settings = await fetchAutoCollectSettings();
+                    const nextAt = settings.autoCollect ? await nextAutoCollectAt(settings.intervalDays) : null;
+                    sendResponse({ success: true, data: { ...settings, nextAt, suspended: settings.autoCollect && nextAt === null } });
+                    break;
+                }
+
                 case 'syncSkills':
                     const skillsResult = await backgroundAuth.syncSkills(request.skills);
                     sendResponse({ success: true, data: skillsResult });
@@ -412,6 +420,15 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
 const RESUME_ALARM = 'linkxp-collect-resume';
 let activeCollector = null;
 
+// Collecte automatique (LXP-75)
+const AUTO_COLLECT_ALARM = 'linkxp-auto-collect';
+const AUTO_COLLECT_CHECK_MINUTES = 60;                   // vérification toutes les heures, sans requête si rien n'est dû
+const AUTO_COLLECT_SETTINGS_KEY = 'autoCollectSettings'; // dernière réponse de GET /linkedin/settings
+const LAST_COLLECT_KEY = 'lastCollectStartedAt';         // début du dernier passage, manuel ou automatique
+const DEV_AUTO_INTERVAL_KEY = 'devAutoCollectIntervalMinutes';
+const DEFAULT_AUTO_COLLECT_DAYS = 7;
+const AUTO_COLLECT_AFTER_PAUSE_MS = 24 * 60 * 60 * 1000; // une pause utilisateur ne bloque la collecte automatique que 24 h
+
 // Écritures sérialisées : une progression tardive ne peut pas écraser l'état final
 let collectStateQueue = Promise.resolve();
 
@@ -485,8 +502,9 @@ function runCollector(collector) {
         .finally(() => { activeCollector = null; });
 }
 
-// Nouveau passage : profil, inventaire, puis file de collecte détaillée reconstruite
-async function startCollection() {
+// Nouveau passage : profil, inventaire, puis file de collecte détaillée reconstruite.
+// trigger : manual (popup) ou auto (collecte périodique), journalisé en tête du passage
+async function startCollection(trigger = 'manual') {
     if (activeCollector) {
         return false;
     }
@@ -500,6 +518,8 @@ async function startCollection() {
     collector.job.pendingRows = previous?.pendingRows || [];
     collector.job.logs = previous?.logs || [];
     collector.job.coverage = previous?.coverage || null;
+    collector.job.startCause = trigger;
+    await chrome.storage.local.set({ [LAST_COLLECT_KEY]: Date.now() });
 
     await setCollectState({ running: true, status: 'running', startedAt: Date.now() }, true);
     runCollector(collector);
@@ -555,18 +575,124 @@ async function pauseCollection() {
     // Reprise programmée (interruption ou plafond du jour) : annulée
     const job = await LinkXPCollector.loadJob();
     if (job && ['running', 'daily_cap'].includes(job.status)) {
-        await chrome.storage.local.set({ collectJob: { ...job, status: 'paused' } });
+        await chrome.storage.local.set({ collectJob: { ...job, status: 'paused', endedAt: Date.now() } });
         await setCollectState({ running: false, status: 'paused', message: COLLECT_END_MESSAGES.paused });
         return true;
     }
     return false;
 }
 
+// ========================================
+// Collecte automatique (LXP-75)
+// Une fois par intervalle (7 jours, fixé par l'app), si le réglage du membre l'autorise et qu'un onglet LinkedIn
+// est ouvert : pas d'onglet ouvert sans l'utilisateur, ni de page de connexion prise pour un blocage.
+// Même passage qu'une collecte manuelle : rythme discret, plafond du jour, arrêt sur blocage.
+// ========================================
+
+/**
+ * Intervalle entre deux collectes automatiques. Une version non empaquetée peut le raccourcir pour tester :
+ *   chrome.storage.local.set({ devAutoCollectIntervalMinutes: 5 })
+ * Ignoré sur une installation du Store.
+ */
+async function autoCollectIntervalMs(days) {
+    if (!('update_url' in chrome.runtime.getManifest())) {
+        const { [DEV_AUTO_INTERVAL_KEY]: minutes } = await chrome.storage.local.get(DEV_AUTO_INTERVAL_KEY);
+        if (Number.isFinite(minutes) && minutes > 0) return minutes * 60 * 1000;
+    }
+    const safeDays = Number.isFinite(days) && days >= 1 ? days : DEFAULT_AUTO_COLLECT_DAYS;
+    return safeDays * DAY_MS;
+}
+
+// Réglages lus sur l'API et gardés pour la popup ; lève DEVICE_LINKING_REQUIRED si le compte n'est pas lié
+async function fetchAutoCollectSettings() {
+    const response = await backgroundAuth.apiRequest('GET', '/linkedin/settings');
+    const settings = {
+        autoCollect: response?.data?.autoCollect === true,
+        intervalDays: response?.data?.autoCollectIntervalDays ?? DEFAULT_AUTO_COLLECT_DAYS,
+        checkedAt: Date.now(),
+    };
+    await chrome.storage.local.set({ [AUTO_COLLECT_SETTINGS_KEY]: settings });
+    return settings;
+}
+
+// Fin de la pause utilisateur, au-delà de laquelle la collecte automatique peut repartir (nouveau passage)
+function pauseExpiresAt(job) {
+    return (job.endedAt || job.lastLinkedInCall || 0) + AUTO_COLLECT_AFTER_PAUSE_MS;
+}
+
+/**
+ * Date de la prochaine collecte automatique possible, ou null si elle est suspendue (blocage LinkedIn : seule une
+ * relance manuelle la réactive). Passage en cours ou au plafond : la date normale, la collecte en cours la repousse.
+ */
+async function nextAutoCollectAt(intervalDays) {
+    const job = await LinkXPCollector.loadJob();
+    if (job?.status === 'blocked') return null;
+    const next = await lastCollectAt() + await autoCollectIntervalMs(intervalDays);
+    return job?.status === 'paused' ? Math.max(next, pauseExpiresAt(job)) : next;
+}
+
+async function lastCollectAt() {
+    const { [LAST_COLLECT_KEY]: last, collectState } = await chrome.storage.local.get([LAST_COLLECT_KEY, 'collectState']);
+    // Installation antérieure à la 1.3.6 : date du dernier passage connu
+    return last || collectState?.startedAt || collectState?.finishedAt || 0;
+}
+
+/**
+ * Lance une collecte automatique si elle est due. Renvoie la raison de la décision (appelable depuis la console
+ * du service worker pour tester : await maybeAutoCollect()).
+ * Vérifications sans requête d'abord ; l'API n'est interrogée qu'une fois l'intervalle écoulé.
+ */
+async function maybeAutoCollect() {
+    if (activeCollector) return 'collecte déjà en cours';
+
+    // Passage en cours, au plafond (reprise prévue) ou arrêté sur un blocage LinkedIn : rien de nouveau. Après un
+    // blocage, seule une collecte relancée à la main repart. Pause utilisateur : bloquante 24 h, puis la collecte
+    // automatique repart sur un nouveau passage (inventaire compris, la file en pause pouvant être ancienne).
+    const job = await LinkXPCollector.loadJob();
+    if (job && ['running', 'daily_cap', 'blocked'].includes(job.status)) return `passage ${job.status}`;
+    if (job?.status === 'paused' && Date.now() < pauseExpiresAt(job)) return 'passage paused depuis moins de 24 h';
+
+    if (!(await backgroundAuth.isLinked())) return 'compte non lié';
+
+    const last = await lastCollectAt();
+    const { [AUTO_COLLECT_SETTINGS_KEY]: cached } = await chrome.storage.local.get(AUTO_COLLECT_SETTINGS_KEY);
+    if (Date.now() - last < await autoCollectIntervalMs(cached?.intervalDays)) return 'pas encore due';
+
+    const tabs = await chrome.tabs.query({ url: 'https://www.linkedin.com/*' });
+    if (!tabs.length) return 'aucun onglet LinkedIn ouvert';
+
+    let settings;
+    try {
+        settings = await fetchAutoCollectSettings();
+    } catch (error) {
+        return `réglages illisibles (${error.message})`;
+    }
+    if (!settings.autoCollect) return 'désactivée dans le compte LinkXP';
+    if (Date.now() - last < await autoCollectIntervalMs(settings.intervalDays)) return 'pas encore due';
+
+    try {
+        return await startCollection('auto') ? 'lancée' : 'non lancée';
+    } catch (error) {
+        return `non lancée (${error.message})`;
+    }
+}
+
 chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === RESUME_ALARM) {
         resumeCollection(true).catch(error => console.error('Reprise de la collecte impossible:', error));
     }
+    if (alarm.name === AUTO_COLLECT_ALARM) {
+        maybeAutoCollect()
+            .then(reason => console.log('Collecte automatique :', reason))
+            .catch(error => console.error('Collecte automatique impossible:', error));
+    }
 });
+
+// Alarme créée une fois ; elle survit aux redémarrages du service worker et de Chrome
+chrome.alarms.get(AUTO_COLLECT_ALARM).then(alarm => alarm || chrome.alarms.create(AUTO_COLLECT_ALARM, {
+    delayInMinutes: 5,
+    periodInMinutes: AUTO_COLLECT_CHECK_MINUTES,
+})).catch(error => console.error('Alarme de collecte automatique:', error));
 
 // Au démarrage du service worker (Chrome relancé, sortie de veille, arrêt pour inactivité) : une collecte
 // « en cours » a été interrompue et reprend seule après un délai ; au plafond du jour, elle reprend le lendemain

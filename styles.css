@@ -390,6 +390,16 @@ h2 {
     border: 1px solid #f5c6cb;
 }
 
+.auto-collect-info {
+    margin-top: 8px;
+    font-size: 12px;
+    color: #666;
+}
+
+.auto-collect-info[hidden] {
+    display: none;
+}
+
 .button-group {
     display: flex;
     gap: 8px;

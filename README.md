@@ -30,14 +30,14 @@ L'extension ne publie rien, ne modifie rien et n'interagit pas avec LinkedIn au 
 
 ### Rôle de chaque module
 
-**`background.js`** — Service worker principal. Gère l'authentification par device linking (init → validation web → tokens), le refresh automatique des tokens, et les appels authentifiés à l'API LinkXP. Instancie `LinkXPCollector` pour lancer une collecte.
+**`background.js`** — Service worker principal. Gère l'authentification par device linking (init → validation web → tokens), le refresh automatique des tokens, et les appels authentifiés à l'API LinkXP. Instancie `LinkXPCollector` pour lancer une collecte, manuelle ou automatique (vérification horaire, réglage lu sur l'API).
 
 **`collector.js`** — Chargé par `background.js` via `importScripts()`. Contient :
 - `LinkXPParsers` : fonctions pures de parsing (inventaire, statistiques, commentaires)
 - `LinkXPCollector` : orchestration d'un passage de collecte (profil → abonnés → inventaire → file de collecte détaillée traitée post par post), persisté pour reprendre après une interruption
 - `linkxpLinkedInRequest()` : fonction injectée dans un onglet LinkedIn via `chrome.scripting` pour exécuter les requêtes avec la session de l'utilisateur
 
-**`popup.js`** — Interface utilisateur. Actions : ouvrir l'app LinkXP (onglet existant réutilisé), lier/délier le compte LinkXP, collecter les publications, mettre en pause / reprendre la collecte, collecter les compétences. Affiche la progression et la couverture (« statistiques détaillées pour X de vos Y posts ») en temps réel via `chrome.storage.onChanged`.
+**`popup.js`** — Interface utilisateur. Actions : ouvrir l'app LinkXP (onglet existant réutilisé), lier/délier le compte LinkXP, collecter les publications, mettre en pause / reprendre la collecte, collecter les compétences. Affiche le réglage de collecte automatique, la progression et la couverture (« statistiques détaillées pour X de vos Y posts ») en temps réel via `chrome.storage.onChanged`.
 
 ## Installation
 
@@ -105,7 +105,9 @@ Les paramètres de collecte sont dans l'objet `LINKXP_COLLECT` en tête de `coll
 
 5. **Arrière-plan et reprise** — Le passage (file, avancement, lignes et journal pas encore envoyés) est persisté dans `chrome.storage.local.collectJob`. Les attentes longues sont découpées en tranches de 20 s pour que le service worker ne soit pas arrêté. Une collecte interrompue (service worker arrêté, Chrome fermé, veille) reprend seule après un délai ; au plafond du jour, elle reprend le lendemain (`chrome.alarms`). Jamais après un signal de blocage LinkedIn ni une pause demandée par l'utilisateur.
 
-6. **Journal du déroulement** — Les reprises et les pauses longues sont journalisées avec les appels LinkedIn (`POST /linkedin/collect-log`), sous la route `collect_event` : cause dans `target`, durée dans `durationMs`, `success = 1` et aucune anomalie, pour ne pas déclencher l'alerte de collecte. Causes :
+6. **Collecte automatique** — Toutes les heures (`chrome.alarms`, `linkxp-auto-collect`), l'extension vérifie si une collecte est due : dernier passage, manuel ou automatique, plus ancien que l'intervalle fixé par l'app (7 jours), et un onglet LinkedIn ouvert. Elle n'ouvre pas d'onglet LinkedIn d'elle-même : la session doit être active, sinon la page de connexion serait prise pour un blocage. Le réglage du membre est lu alors seulement, par `GET /linkedin/settings` (`autoCollect`, `autoCollectIntervalDays`), désactivable depuis la page compte de l'app et coupé à la fin de l'accès. Aucune collecte automatique tant qu'un passage est en cours ou au plafond du jour. Après une pause demandée par l'utilisateur, elle est bloquée 24 h, puis repart sur un nouveau passage, inventaire compris. Après un blocage LinkedIn, elle est suspendue : seule une collecte relancée à la main la réactive. Le passage est le même qu'une collecte manuelle (rythme discret, plafond du jour) ; il commence par une ligne `collect_event` / `start_auto` (`start_manual` pour une collecte lancée depuis la popup). La popup affiche le réglage et la date de la prochaine collecte automatique.
+
+7. **Journal du déroulement** — Les reprises et les pauses longues sont journalisées avec les appels LinkedIn (`POST /linkedin/collect-log`), sous la route `collect_event` : cause dans `target`, durée dans `durationMs`, `success = 1` et aucune anomalie, pour ne pas déclencher l'alerte de collecte. Causes :
 
    | `target` | Quand | `durationMs` |
    |----------|-------|--------------|
@@ -119,7 +121,7 @@ Les paramètres de collecte sont dans l'objet `LINKXP_COLLECT` en tête de `coll
 
    Chrome fermé ou service worker arrêté se distinguent par `chrome.storage.session`, vidé à la fermeture de Chrome. Le dernier signe de vie (`chrome.storage.local.collectHeartbeat`) est noté toutes les 20 s pendant les attentes.
 
-7. **Progression** — L'état de la collecte est partagé avec la popup via `chrome.storage.local.collectState`. La collecte continue même si la popup est fermée.
+8. **Progression** — L'état de la collecte est partagé avec la popup via `chrome.storage.local.collectState`. La collecte continue même si la popup est fermée.
 
 Le détail du protocole de collecte, du parsing et de la gestion des anomalies est documenté dans les commentaires de `collector.js`.
 
@@ -165,6 +167,24 @@ Une copie chargée en mode développeur peut baisser le plafond de requêtes du 
 5. Fin du test : `chrome.storage.local.remove('devDailyCap')` rétablit le plafond de 300.
 
 Le réglage est ignoré sur une installation du Store.
+
+### Tester la collecte automatique
+
+Copie chargée en mode développeur, compte lié, onglet LinkedIn ouvert :
+
+1. Console du service worker : raccourcir l'intervalle
+   ```js
+   chrome.storage.local.set({ devAutoCollectIntervalMinutes: 5 })
+   ```
+2. Lancer la vérification sans attendre l'alarme horaire, et lire la décision :
+   ```js
+   await maybeAutoCollect()
+   ```
+   Réponses attendues selon l'état : `pas encore due` (collecte de moins de 5 min), `aucun onglet LinkedIn ouvert`, `désactivée dans le compte LinkXP` (réglage coupé dans l'app), `passage paused depuis moins de 24 h`, `passage blocked`, `lancée`. Pour simuler une pause de plus de 24 h : `chrome.storage.local.get('collectJob').then(({ collectJob }) => chrome.storage.local.set({ collectJob: { ...collectJob, endedAt: Date.now() - 25 * 3600e3 } }))`.
+3. Sur `lancée` : la popup affiche la collecte en cours, et le passage commence par une ligne `collect_event` / `start_auto` dans `tl_linkedin_collect_log`.
+4. Désactiver la collecte automatique dans la page compte de l'app : la popup affiche « Collecte automatique désactivée », `maybeAutoCollect()` répond `désactivée dans le compte LinkXP`.
+5. `chrome.alarms.getAll()` contient `linkxp-auto-collect` (toutes les 60 min), y compris après un redémarrage de Chrome.
+6. Fin du test : `chrome.storage.local.remove('devAutoCollectIntervalMinutes')`.
 
 ### Tester la journalisation des reprises
 

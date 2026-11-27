@@ -538,6 +538,7 @@ class LinkXPCollector {
             lastLinkedInCall: 0,
             endedAt: null,                // fin du dernier essai (pause, plafond, erreur) : durée avant la reprise
             resume: null,                 // { cause, since } : reprise à journaliser au prochain essai
+            startCause: null,             // manual ou auto : origine du passage, journalisée à son début
             error: null,
             summary: { inventory: 0, originals: 0, detailed: 0, unavailable: 0, followers: null, anomalies: 0 },
         };
@@ -589,6 +590,10 @@ class LinkXPCollector {
     async run() {
         let status = 'done';
         try {
+            if (this.job.startCause) {
+                this.logEvent(`start_${this.job.startCause}`);
+                this.job.startCause = null;
+            }
             const resume = this.job.resume;
             if (resume) {
                 this.logEvent(`resume_${resume.cause}`, resume.since ? Date.now() - resume.since : 0);

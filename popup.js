@@ -5,6 +5,7 @@ const collectStatus = document.getElementById('collectStatus');
 const linkAccountBtn = document.getElementById('linkAccountBtn');
 const authStatus = document.getElementById('authStatus');
 const openAppBtn = document.getElementById('openAppBtn');
+const autoCollectInfo = document.getElementById('autoCollectInfo');
 
 const APP_URL = 'https://app.linkxp.net/';
 
@@ -39,6 +40,7 @@ async function linkAccount() {
                 await sendMessageToBackground('clearTokens');
                 showNotification('Compte délié', 'success');
                 await updateAuthStatus();
+                renderAutoCollectInfo();
             }
             return;
         }
@@ -498,6 +500,29 @@ async function applyPopupFocus() {
     button.scrollIntoView({ block: 'center' });
 }
 
+// Collecte automatique (LXP-75) : réglage lu sur l'API à l'ouverture de la popup, masqué si le compte n'est pas lié
+async function renderAutoCollectInfo() {
+    autoCollectInfo.hidden = true;
+    try {
+        const { isLinked } = await sendMessageToBackground('checkAuthStatus');
+        if (!isLinked) return;
+        const info = await sendMessageToBackground('getAutoCollectInfo');
+        if (!info.autoCollect) {
+            autoCollectInfo.textContent = 'Collecte automatique désactivée (réglable dans votre compte LinkXP).';
+        } else if (info.suspended) {
+            autoCollectInfo.textContent = 'Collecte automatique suspendue après un arrêt de LinkedIn : relancez une collecte pour la réactiver.';
+        } else {
+            const next = info.nextAt && info.nextAt > Date.now()
+                ? `prochaine à partir du ${new Date(info.nextAt).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' })}`
+                : 'prochaine dès que possible';
+            autoCollectInfo.textContent = `Collecte automatique : tous les ${info.intervalDays} jours si Chrome est ouvert avec un onglet LinkedIn, ${next}.`;
+        }
+        autoCollectInfo.hidden = false;
+    } catch (error) {
+        // Réglage illisible (API indisponible) : on n'affiche rien plutôt qu'une information fausse
+    }
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
     await updateAuthStatus();
     setupEventListeners();
@@ -506,6 +531,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const { collectState } = await chrome.storage.local.get('collectState');
     renderCollectState(collectState);
     await applyPopupFocus();
+    renderAutoCollectInfo();
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
