@@ -357,8 +357,9 @@ async function collectSkillsOnly() {
     try {
         setButtonLoading(getSkillsBtn, true);
 
+        // Sans la permission tabs, l'URL n'est connue que pour les sites autorisés (www.linkedin.com, app.linkxp.net)
         const tab = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (!tab[0].url.includes('linkedin.com')) {
+        if (!tab[0]?.url?.startsWith('https://www.linkedin.com/')) {
             showNotification('Veuillez ouvrir LinkedIn', 'error');
             return;
         }
