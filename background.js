@@ -410,6 +410,10 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
 // ========================================
 
 const RESUME_ALARM = 'linkxp-collect-resume';
+// Réveil périodique pendant un passage : si le service worker a été arrêté (veille, arrêt pour inactivité)
+// sans être relancé par un autre événement, l'alarme le relance et la collecte reprend
+const WATCHDOG_ALARM = 'linkxp-collect-watchdog';
+const WATCHDOG_PERIOD_MINUTES = 1;
 let activeCollector = null;
 
 // Écritures sérialisées : une progression tardive ne peut pas écraser l'état final
@@ -434,6 +438,45 @@ async function scheduleResume(when) {
     await chrome.alarms.create(RESUME_ALARM, { when });
 }
 
+// Plafond du jour atteint par le passage, mais pas forcément aujourd'hui : un compteur d'un autre jour est à zéro
+async function dailyCapReachedToday() {
+    const { [LINKXP_DAILY_KEY]: daily } = await chrome.storage.local.get(LINKXP_DAILY_KEY);
+    return daily?.day === linkxpToday();
+}
+
+/**
+ * Collecte lancée par l'utilisateur et interrompue (Chrome relancé, sortie de veille, service worker arrêté) :
+ * reprise programmée après un délai ; au plafond du jour, le lendemain, ou tout de suite si le jour a changé
+ * entre-temps. Sans passage « running » ou « daily_cap », rien n'est programmé : aucune collecte ne démarre
+ * d'elle-même.
+ */
+async function recoverCollection() {
+    if (activeCollector) {
+        return;
+    }
+    const job = await LinkXPCollector.loadJob();
+    if (!job || !['running', 'daily_cap'].includes(job.status)) {
+        await chrome.alarms.clear(WATCHDOG_ALARM);
+        // État d'une version précédente sans passage persisté
+        const { collectState } = await chrome.storage.local.get('collectState');
+        if (collectState?.running && !job) {
+            await setCollectState({ running: false, ok: false, finishedAt: Date.now(), message: 'Collecte interrompue, relancez-la.' });
+        }
+        return;
+    }
+    // Passage relancé pendant les lectures ci-dessus, ou reprise déjà programmée
+    if (activeCollector || await chrome.alarms.get(RESUME_ALARM)) {
+        return;
+    }
+
+    if (job.status === 'daily_cap' && await dailyCapReachedToday()) {
+        await scheduleResume(nextDayResumeTime());
+        return;
+    }
+    await scheduleResume(Date.now() + linkxpRandomBetween(LINKXP_COLLECT.RESUME_DELAY_MS));
+    await setCollectState({ running: true, status: 'running', message: 'Collecte interrompue : reprise automatique dans un instant…' });
+}
+
 // État de la collecte exposé à l'écran de constats (LINKXP_PING) : avancement, sans détail technique
 async function collectSummary() {
     const { collectState } = await chrome.storage.local.get('collectState');
@@ -453,11 +496,12 @@ async function collectSummary() {
 const COLLECT_END_MESSAGES = {
     done: 'Collecte terminée',
     paused: 'Collecte en pause',
-    daily_cap: 'Limite du jour atteinte : la collecte reprendra seule demain, laissez Chrome ouvert.',
+    daily_cap: 'Limite du jour atteinte : la collecte reprendra seule demain, dès que Chrome sera ouvert.',
 };
 
 function runCollector(collector) {
     activeCollector = collector;
+    chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: WATCHDOG_PERIOD_MINUTES });
     const progress = (state) => setCollectState({ ...state, running: true, status: 'running' });
 
     collector.onProgress = progress;
@@ -465,6 +509,7 @@ function runCollector(collector) {
 
     collector.run()
         .then(async result => {
+            await chrome.alarms.clear(WATCHDOG_ALARM);
             if (result.status === 'daily_cap') {
                 await scheduleResume(nextDayResumeTime());
             }
@@ -481,7 +526,10 @@ function runCollector(collector) {
                 message: COLLECT_END_MESSAGES[result.status] || result.error,
             });
         })
-        .catch(error => setCollectState({ running: false, status: 'error', finishedAt: Date.now(), ok: false, error: error.message, message: error.message }))
+        .catch(async error => {
+            await chrome.alarms.clear(WATCHDOG_ALARM);
+            await setCollectState({ running: false, status: 'error', finishedAt: Date.now(), ok: false, error: error.message, message: error.message });
+        })
         .finally(() => { activeCollector = null; });
 }
 
@@ -536,6 +584,7 @@ async function resumeCollection(auto = false) {
 
 async function pauseCollection() {
     await chrome.alarms.clear(RESUME_ALARM);
+    await chrome.alarms.clear(WATCHDOG_ALARM);
 
     if (activeCollector) {
         activeCollector.requestStop();
@@ -557,30 +606,19 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === RESUME_ALARM) {
         resumeCollection(true).catch(error => console.error('Reprise de la collecte impossible:', error));
     }
+    if (alarm.name === WATCHDOG_ALARM) {
+        recoverCollection().catch(error => console.error('Erreur reprise de collecte:', error));
+    }
 });
 
-// Au démarrage du service worker (Chrome relancé, sortie de veille, arrêt pour inactivité) : une collecte
-// « en cours » a été interrompue et reprend seule après un délai ; au plafond du jour, elle reprend le lendemain
-(async () => {
-    const job = await LinkXPCollector.loadJob();
-    if (activeCollector) {
-        return;
-    }
-    if (job?.status === 'running') {
-        await scheduleResume(Date.now() + linkxpRandomBetween(LINKXP_COLLECT.RESUME_DELAY_MS));
-        await setCollectState({ running: true, status: 'running', message: 'Collecte interrompue : reprise automatique dans un instant…' });
-        return;
-    }
-    if (job?.status === 'daily_cap' && !(await chrome.alarms.get(RESUME_ALARM))) {
-        await scheduleResume(nextDayResumeTime());
-        return;
-    }
-    // État d'une version précédente sans passage persisté
-    const { collectState } = await chrome.storage.local.get('collectState');
-    if (collectState?.running && !job) {
-        await setCollectState({ running: false, ok: false, finishedAt: Date.now(), message: 'Collecte interrompue, relancez-la.' });
-    }
-})().catch(error => console.error('Erreur reprise de collecte:', error));
+// Lancement de Chrome : réveille le service worker (rien d'autre ne le fait tant que la popup n'est pas
+// ouverte) ; les alarmes ne survivent pas toujours à un redémarrage du navigateur
+chrome.runtime.onStartup.addListener(() => {
+    recoverCollection().catch(error => console.error('Erreur reprise de collecte:', error));
+});
+
+// Démarrage du service worker pour tout autre motif (sortie de veille, arrêt pour inactivité, mise à jour)
+recoverCollection().catch(error => console.error('Erreur reprise de collecte:', error));
 
 // Gestion des erreurs globales
 self.addEventListener('error', (event) => {
