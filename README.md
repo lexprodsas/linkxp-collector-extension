@@ -41,7 +41,7 @@ L'extension ne publie rien, ne modifie rien et n'interagit pas avec LinkedIn au 
 
 ## Installation
 
-L'extension s'installe depuis le Chrome Web Store : [LinkXP — LinkedIn Stats Collector](https://chromewebstore.google.com/detail/linkxp-linkedin-stats-col/ohokllohblbpglaehhjjfncdkommmbon) (ID `ohokllohblbpglaehhjjfncdkommmbon`). Chrome la met ensuite à jour automatiquement.
+L'extension s'installe depuis le Chrome Web Store : [LinkXP — statistiques de vos posts LinkedIn](https://chromewebstore.google.com/detail/ohokllohblbpglaehhjjfncdkommmbon) (ID `ohokllohblbpglaehhjjfncdkommmbon`). Chrome la met ensuite à jour automatiquement.
 
 Une ancienne version installée à partir d'un fichier zip doit être supprimée depuis `chrome://extensions` : elle a un autre ID, que l'API LinkXP n'accepte plus pour lier un compte.
 
@@ -249,7 +249,7 @@ Un écart de plus de quelques minutes entre deux appels LinkedIn sans ligne `col
 
 Pas de build nécessaire. L'extension est distribuée uniquement par le Chrome Web Store. Pour publier une nouvelle version :
 
-1. Mettre à jour `version` dans `manifest.json`. Si les permissions ou les données envoyées changent : mettre à jour la page de règles de confidentialité (https://app.linkxp.net/regles-confidentialite) et l'onglet « Pratiques en matière de confidentialité » du tableau de bord du Store (justification des permissions, données déclarées)
+1. Mettre à jour `version` dans `manifest.json`. Si les permissions ou les données envoyées changent : mettre à jour la page de règles de confidentialité (https://www.linkxp.net/regles-confidentialite) et l'onglet « Pratiques en matière de confidentialité » du tableau de bord du Store (justification des permissions, données déclarées)
 2. Créer le paquet (retire le champ `key` du manifest et n'inclut que les fichiers de l'extension) :
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\package.ps1
